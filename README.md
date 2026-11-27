@@ -1,11 +1,12 @@
 # egress-check
 
-A single-file, zero-dependency CLI that scores one proxy's **egress
-quality**: is this node alive, where does traffic actually come out, does
-it leak your real IP, how slow is it, does DNS leak — and, with
-`--verdicts`, can the exit actually reach the AI services you care
-about (Gemini, Claude, ChatGPT, YouTube, GitHub, Google), or is it
-geo-routed to China?
+A single-file CLI that scores a proxy's **egress quality**: is this
+node alive, where does traffic actually come out, does it leak your
+real IP, how slow is it, does DNS leak — and, with `--verdicts`, can
+the exit actually reach the AI services you care about (Gemini,
+Claude, ChatGPT, YouTube, GitHub, Google), or is it geo-routed to
+China? Point it at one proxy URL, or at a whole Clash subscription
+file (`--subscription`) to score every node in it, ranked best-first.
 
 ```text
 $ python3 egress-check.py socks5://user:pass@host:1080 --verdicts
@@ -28,9 +29,28 @@ verdicts
 score        100/100 (A)
 ```
 
-Exit status: `0` when the proxy is alive, `1` when it is dead, `2` on
-usage errors — so it composes with scripts
+Exit status: `0` when the proxy is alive (subscription mode: at least
+one node alive), `1` when it is dead, `2` on usage errors — so it
+composes with scripts
 (`egress-check.py socks5://host:1080 || echo "node down"`).
+
+Subscription mode ranks the whole file in one table:
+
+```text
+$ python3 egress-check.py --subscription clash.yaml --verdicts
+egress-check subscription (direct mode): 9/11 checked nodes alive, 2 skipped, 13 total
+#   node                        type      score      exit                    latency
+------------------------------------------------------------------------------------
+1   US-LA-1                     socks5    100/100 (A) 198.23.243.226 (US)     120 ms
+    verdicts: 6/6 services ok
+2   UK-London                   socks5    85/100 (A)  45.38.107.97 (GB)       300 ms
+    verdicts: 5/6 services ok; Claude:captcha
+...
+skipped:
+  AWS-VLESS (vless) — type vless needs a core (use --controller)
+best per group:
+  PROXY: US-LA-1
+```
 
 ## Why this exists
 
@@ -56,6 +76,11 @@ python3 egress-check.py socks5://user:pass@host:1080
 python3 egress-check.py http://host:8080 --json
 python3 egress-check.py socks5://host:1080 --samples 3 --timeout 8
 python3 egress-check.py socks5://host:1080 --verdicts
+python3 egress-check.py --subscription clash.yaml
+python3 egress-check.py --subscription clash.yaml --verdicts --json
+python3 egress-check.py --subscription clash.yaml \
+    --controller http://127.0.0.1:9090 --secret SECRET \
+    --controller-group PROXY --via socks5://127.0.0.1:7890
 python3 egress-check.py --self-test
 ```
 
@@ -70,6 +95,23 @@ python3 egress-check.py --self-test
   plain run stays fast.
 * `--json` prints the full result as machine-readable JSON instead of
   the table.
+* `--subscription FILE` scores every node in a Clash/Mihomo
+  subscription YAML instead of one proxy URL (needs PyYAML, see
+  Requirements). `--limit N` checks only the first N nodes.
+  * `socks5` and `http` nodes are spoken to directly. Every other
+    type (`ss`, `vmess`, `vless`, `trojan`, ...) needs a real core,
+    so those nodes are reported as skipped — one broken or
+    unsupported entry never aborts the whole run.
+  * With `--controller URL` (a Mihomo external-controller, plus
+    `--secret` if one is set), *every* node is checked through the
+    core: the node is selected in `--controller-group` (default
+    `PROXY`) via the controller API, checked through the core's
+    local proxy port (`--via socks5://127.0.0.1:7890`), and the
+    group's original selection is restored afterwards — even if a
+    check fails midway.
+  * The table ranks checked nodes by score (then latency), lists
+    skipped nodes with their reasons, and ends with the best alive
+    node per proxy group. Node credentials are never printed.
 
 ## How each check works
 
@@ -125,13 +167,16 @@ Grades: A ≥ 80, B ≥ 60, C ≥ 40, D below.
 
 ## Requirements
 
-Python 3.9+. Standard library only — the SOCKS5 handshake (RFC 1928,
-with username/password auth per RFC 1929) is implemented by hand,
-because the standard library has no SOCKS client.
+Python 3.9+. Single-node mode is standard library only — the SOCKS5
+handshake (RFC 1928, with username/password auth per RFC 1929) is
+implemented by hand, because the standard library has no SOCKS
+client. Subscription mode additionally needs PyYAML
+(`pip install pyyaml`); without it, `--subscription` exits with a
+clear install hint instead of a traceback.
 
 ## Self-test
 
-`--self-test` runs fully offline (17 checks): proxy-URL parsing, exact
+`--self-test` runs fully offline (21 checks): proxy-URL parsing, exact
 SOCKS5 handshake bytes (no-auth and user/pass), refused-CONNECT errors,
 HTTP response parsing (Content-Length and chunked), the HTTP-proxy
 CONNECT tunnel plus absolute-URI fallback, anonymity grading,
@@ -140,7 +185,12 @@ proxy (scores 0), a check that credentials never appear in output,
 verdict classification (Gemini auth error vs region refusal, Google
 redirect to `.hk` vs plain 200, Cloudflare challenge pages), a stubbed
 verdicts run covering all six services, a fetch failure degrading to
-`blocked`, and a TLS-wrap failure surfacing as `ProxyError`.
+`blocked`, a TLS-wrap failure surfacing as `ProxyError`, subscription
+YAML parsing and entry mapping (including malformed entries being
+skipped, not crashing), a stubbed direct subscription run (ranking,
+skip reasons, best-per-group, credentials hidden), the controller
+client's select/restore calls with quoted names, and a stubbed
+controller-mode run proving the original group selection is restored.
 
 ## Related work and roadmap
 
@@ -153,21 +203,29 @@ of those do in one place, is a scorecard driven by a Clash subscription
 file, with AI-service verdicts (Gemini / Claude / ChatGPT / YouTube /
 GitHub reachability plus "sent to China" detection) at its core.
 
-Roadmap: stage 1 — single-node mode. Stage 2 (this release) — AI
-service verdicts. Stage 3 — subscription mode: read a Clash YAML and
-score every node in it. Stage 4 — streaming unlocks, scheduled
+Roadmap: stage 1 — single-node mode. Stage 2 — AI service verdicts.
+Stage 3 (this release) — subscription mode: read a Clash YAML and
+score every node in it, directly or through a Mihomo
+external-controller. Stage 4 — streaming unlocks, scheduled
 re-checks, history.
 
 ## Limitations
 
 * Geo/ASN data comes from ip-api.com (free tier, no key); if it is
-unreachable, the check reports the proxy dead even though the proxy
-itself may be fine — the error message says which endpoint failed.
+  unreachable, the check reports the proxy dead even though the proxy
+  itself may be fine — the error message says which endpoint failed.
 * Latency includes the full request round-trip through the proxy, not
   just TCP connect time.
 * Verdicts are a single GET each: a service that is slow or flaky can
   show `blocked` on one run and `ok` on the next — re-run before
   concluding a node is unusable for that service.
+* In subscription direct mode, only `socks5`/`http` nodes can be
+  checked; everything else is skipped. Checking those nodes needs a
+  running Mihomo core with the subscription loaded, reachable via
+  `--controller`, and its local proxy port passed as `--via`.
+  Subscription checks run sequentially, so a large file with
+  `--verdicts` takes a while — `--limit` and smaller `--samples`
+  keep a quick pass quick.
 
 ## License
 

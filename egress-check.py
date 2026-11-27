@@ -31,12 +31,27 @@ Usage:
     egress-check.py http://host:8080 --json
     egress-check.py socks5://host:1080 --samples 3 --timeout 8
     egress-check.py socks5://host:1080 --verdicts
+    egress-check.py --subscription clash.yaml
+    egress-check.py --subscription clash.yaml --verdicts --json
+    egress-check.py --subscription clash.yaml \\
+        --controller http://127.0.0.1:9090 --secret SECRET \\
+        --controller-group PROXY --via socks5://127.0.0.1:7890
     egress-check.py --self-test
 
-This is stage 2 of the egress-check project (single-node mode + AI-service
-verdicts). Stage 3 reads a Clash subscription YAML and scores every node
-in it, stage 4 adds streaming-unlock checks and scheduled re-checks with
-history.
+Subscription mode (stage 3) reads a Clash/Mihomo subscription YAML and
+scores every node in it, ranked best-first, with a per-group best-node
+summary. ``socks5`` and ``http`` nodes are spoken to directly; every
+other type (ss, vmess, vless, trojan, ...) needs a real core, so those
+nodes are reported as skipped unless ``--controller`` is given: then
+each node is selected in a Mihomo proxy group through the
+external-controller API and checked through the core's local proxy port
+(``--via``), and the group's original selection is restored afterwards.
+Subscription mode needs PyYAML (``pip install pyyaml``); everything
+else stays standard-library only.
+
+This is stage 3 of the egress-check project (single-node mode +
+AI-service verdicts + subscription scorecard). Stage 4 adds
+streaming-unlock checks and scheduled re-checks with history.
 """
 
 import argparse
@@ -49,9 +64,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 USER_AGENT = "egress-check/" + VERSION
 
 IP_API_URL = ("http://ip-api.com/json/"
@@ -766,6 +781,280 @@ def run_check(spec, timeout=10.0, samples=5, fetch=None, direct_fetch=None,
 
 
 # --------------------------------------------------------------------------
+# Subscription mode (stage 3)
+# --------------------------------------------------------------------------
+
+# Clash proxy types this tool can speak itself, without a core.
+DIRECT_TYPES = ("socks5", "http")
+
+
+def parse_subscription_text(text):
+    """Parse Clash subscription YAML text into a dict.
+
+    Needs PyYAML; without it this raises ProxyError with an install
+    hint instead of crashing with an ImportError traceback.
+    """
+    try:
+        import yaml
+    except ImportError:
+        raise ProxyError(
+            "subscription mode needs PyYAML: pip install pyyaml")
+    try:
+        data = yaml.safe_load(text)
+    except Exception as e:
+        raise ProxyError(f"cannot parse subscription YAML: {e}")
+    if not isinstance(data, dict):
+        raise ProxyError("subscription YAML is not a mapping")
+    proxies = data.get("proxies")
+    if not isinstance(proxies, list) or not proxies:
+        raise ProxyError("subscription YAML has no non-empty 'proxies' list")
+    return data
+
+
+def load_subscription(path):
+    """Read and parse a Clash subscription YAML file."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as e:
+        raise ProxyError(f"cannot read subscription file: {e}")
+    return parse_subscription_text(text)
+
+
+def proxy_entry_to_spec(entry):
+    """Map one Clash `proxies:` entry to a ProxySpec.
+
+    Returns (spec, None) for directly testable types, or
+    (None, reason) when the entry cannot be checked without a core
+    or is malformed. Never raises on a bad entry: one broken node in
+    a subscription must not abort the whole scorecard.
+    """
+    if not isinstance(entry, dict):
+        return None, "entry is not a mapping"
+    ptype = str(entry.get("type") or "").lower()
+    if ptype not in DIRECT_TYPES:
+        return None, (f"type {ptype or '?'} needs a core "
+                      "(use --controller)")
+    server = entry.get("server")
+    port = entry.get("port")
+    if not server or not isinstance(port, int) or not 1 <= port <= 65535:
+        return None, "missing or invalid server/port"
+    return ProxySpec(ptype, str(server), port,
+                     entry.get("username"), entry.get("password")), None
+
+
+def group_membership(sub):
+    """{proxy name: [group names]} from `proxy-groups:` (order kept)."""
+    membership = {}
+    for group in sub.get("proxy-groups") or []:
+        if not isinstance(group, dict):
+            continue
+        gname = group.get("name")
+        if not gname:
+            continue
+        for pname in group.get("proxies") or []:
+            membership.setdefault(str(pname), []).append(str(gname))
+    return membership
+
+
+class ControllerClient:
+    """Minimal Mihomo external-controller client for group selection.
+
+    ``request`` is injectable for --self-test: it takes
+    (method, path, body_dict_or_None) and returns (status, parsed_json).
+    The default implementation talks plain HTTP to the controller,
+    ignoring environment proxies (the controller is a local API).
+    """
+
+    def __init__(self, base_url, secret=None, timeout=10.0, request=None):
+        self.base_url = base_url.rstrip("/")
+        self.secret = secret
+        self.timeout = timeout
+        self._request = request or self._http_request
+
+    def _http_request(self, method, path, body):
+        url = self.base_url + path
+        data = None
+        headers = {"User-Agent": USER_AGENT}
+        if self.secret:
+            headers["Authorization"] = f"Bearer {self.secret}"
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                       method=method)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, {}
+        except Exception as e:
+            raise ProxyError(
+                f"controller request failed: {type(e).__name__}: {e}")
+
+    def current_selection(self, group):
+        """The node currently selected in `group` (its `now` field)."""
+        status, data = self._request(
+            "GET", f"/proxies/{quote(str(group), safe='')}", None)
+        if status != 200 or not isinstance(data, dict):
+            raise ProxyError(
+                f"controller: cannot read group {group!r} "
+                f"(HTTP {status})")
+        return data.get("now")
+
+    def select(self, group, node):
+        """Select `node` in `group`. Raises ProxyError on failure."""
+        status, _data = self._request(
+            "PUT", f"/proxies/{quote(str(group), safe='')}",
+            {"name": str(node)})
+        if status not in (200, 204):
+            raise ProxyError(
+                f"controller: cannot select {node!r} in {group!r} "
+                f"(HTTP {status})")
+
+
+def _rank_key(row):
+    """Checked nodes first: score desc, then median latency asc."""
+    res = row.get("result") or {}
+    lat = (res.get("latency_ms") or {}).get("median")
+    return (0 if row["status"] == "checked" else 1,
+            -(res.get("score") or 0),
+            lat if lat is not None else float("inf"),
+            row["name"])
+
+
+def run_subscription(sub, timeout=10.0, samples=5, verdicts=False,
+                     fetch=None, direct_fetch=None, controller=None,
+                     controller_group=None, via_spec=None, limit=None):
+    """Score every node in a parsed subscription. Returns a report dict.
+
+    Direct mode: socks5/http nodes are checked as-is, other types are
+    skipped with a reason. Controller mode (controller + via_spec):
+    each named node is selected in `controller_group` and checked
+    through via_spec (the core's local proxy port); the group's
+    original selection is restored in a finally block, even when a
+    check blows up.
+    """
+    if controller is not None and via_spec is None:
+        raise ProxyError("controller mode needs a --via proxy")
+    membership = group_membership(sub)
+    entries = [e for e in (sub.get("proxies") or [])
+               if isinstance(e, dict) and e.get("name")]
+    if limit is not None:
+        entries = entries[:limit]
+
+    original = None
+    if controller is not None:
+        original = controller.current_selection(controller_group)
+
+    rows = []
+    try:
+        for entry in entries:
+            name = str(entry["name"])
+            row = {"name": name,
+                   "type": str(entry.get("type") or "?"),
+                   "groups": membership.get(name, []),
+                   "status": "skipped", "skip_reason": None,
+                   "result": None}
+            if controller is not None:
+                try:
+                    controller.select(controller_group, name)
+                except ProxyError as e:
+                    row["skip_reason"] = str(e)
+                    rows.append(row)
+                    continue
+                row["result"] = run_check(
+                    via_spec, timeout=timeout, samples=samples,
+                    fetch=fetch, direct_fetch=direct_fetch,
+                    verdicts=verdicts)
+                row["status"] = "checked"
+            else:
+                spec, reason = proxy_entry_to_spec(entry)
+                if spec is None:
+                    row["skip_reason"] = reason
+                else:
+                    row["result"] = run_check(
+                        spec, timeout=timeout, samples=samples,
+                        fetch=fetch, direct_fetch=direct_fetch,
+                        verdicts=verdicts)
+                    row["status"] = "checked"
+            rows.append(row)
+    finally:
+        if controller is not None and original:
+            try:
+                controller.select(controller_group, original)
+            except ProxyError:
+                pass  # best effort: the scorecard still stands
+
+    rows.sort(key=_rank_key)
+    checked = [r for r in rows if r["status"] == "checked"]
+    alive = [r for r in checked if r["result"] and r["result"]["alive"]]
+    best_by_group = {}
+    for row in alive:  # rows are ranked, first alive per group wins
+        for gname in row["groups"]:
+            best_by_group.setdefault(gname, row["name"])
+    return {"mode": "controller" if controller is not None else "direct",
+            "controller_group": controller_group,
+            "total": len(rows), "checked": len(checked),
+            "alive": len(alive), "skipped": len(rows) - len(checked),
+            "best_by_group": best_by_group, "nodes": rows}
+
+
+def render_subscription_table(report):
+    """Compact ranked scorecard for a whole subscription."""
+    lines = [f"egress-check subscription ({report['mode']} mode): "
+             f"{report['alive']}/{report['checked']} checked nodes alive, "
+             f"{report['skipped']} skipped, {report['total']} total"]
+    header = f"{'#':<4}{'node':<28}{'type':<10}{'score':<11}{'exit':<24}latency"
+    lines.append(header)
+    lines.append("-" * len(header))
+    rank = 0
+    for row in report["nodes"]:
+        if row["status"] != "checked":
+            continue
+        rank += 1
+        res = row["result"]
+        score = f"{res['score']}/100 ({res['grade']})"
+        if res["alive"]:
+            geo = res["country_code"] or res["country"] or "?"
+            exit_ = f"{res['exit_ip'] or '?'} ({geo})"
+            lat = f"{res['latency_ms']['median']} ms"
+        else:
+            exit_, lat = "dead", "-"
+        lines.append(f"{rank:<4}{row['name'][:27]:<28}"
+                     f"{row['type'][:9]:<10}{score:<11}"
+                     f"{exit_[:23]:<24}{lat}")
+        if res.get("verdicts"):
+            ok = sum(1 for v in res["verdicts"].values()
+                     if v["verdict"] == "ok")
+            bad = [f"{v['service']}:{v['verdict']}"
+                   for v in res["verdicts"].values()
+                   if v["verdict"] != "ok"]
+            detail = f"{ok}/{len(res['verdicts'])} services ok"
+            if bad:
+                detail += "; " + ", ".join(bad)
+            lines.append(f"{'':<4}verdicts: {detail}")
+    skipped = [r for r in report["nodes"] if r["status"] != "checked"]
+    if skipped:
+        lines.append("skipped:")
+        for row in skipped:
+            lines.append(f"  {row['name']} ({row['type']}) — "
+                         f"{row['skip_reason']}")
+    if report["best_by_group"]:
+        lines.append("best per group:")
+        for gname in sorted(report["best_by_group"]):
+            lines.append(f"  {gname}: {report['best_by_group'][gname]}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
 
@@ -1117,6 +1406,168 @@ def self_test():
         blob = render_table(res) + json.dumps(res)
         assert "secretuser" not in blob and "secretpass" not in blob
 
+    _SUB_YAML = """
+proxies:
+  - name: node-a
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    username: subuser
+    password: subpass
+  - name: node-b
+    type: http
+    server: 127.0.0.1
+    port: 8080
+  - name: node-c
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+  - name: node-broken
+    type: socks5
+    server: 127.0.0.1
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [node-a, node-b, node-c]
+  - name: US
+    type: select
+    proxies: [node-a]
+"""
+
+    @check("subscription: YAML parse + entry mapping + groups")
+    def _():
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            try:
+                parse_subscription_text(_SUB_YAML)
+            except ProxyError as e:
+                assert "PyYAML" in str(e)
+                return
+            raise AssertionError("expected ProxyError without PyYAML")
+        sub = parse_subscription_text(_SUB_YAML)
+        assert [e["name"] for e in sub["proxies"]] == [
+            "node-a", "node-b", "node-c", "node-broken"]
+        spec, reason = proxy_entry_to_spec(sub["proxies"][0])
+        assert reason is None
+        assert (spec.scheme, spec.host, spec.port) == (
+            "socks5", "127.0.0.1", 1080)
+        assert spec.display == "socks5://127.0.0.1:1080"
+        spec, reason = proxy_entry_to_spec(sub["proxies"][2])
+        assert spec is None and "core" in reason
+        spec, reason = proxy_entry_to_spec(sub["proxies"][3])
+        assert spec is None and "server/port" in reason
+        membership = group_membership(sub)
+        assert membership["node-a"] == ["PROXY", "US"]
+        assert membership["node-c"] == ["PROXY"]
+        for bad in ("proxies: []\n", "- just\n- a\n- list\n"):
+            try:
+                parse_subscription_text(bad)
+            except ProxyError:
+                continue
+            raise AssertionError(f"{bad!r} should have been rejected")
+
+    @check("subscription: direct run ranks, skips, hides credentials")
+    def _():
+        sub = {"proxies": [
+            {"name": "node-a", "type": "socks5", "server": "127.0.0.1",
+             "port": 1080, "username": "subuser", "password": "subpass"},
+            {"name": "node-b", "type": "http", "server": "127.0.0.1",
+             "port": 8080},
+            {"name": "node-c", "type": "vless", "server": "example.com",
+             "port": 443},
+        ], "proxy-groups": [
+            {"name": "PROXY", "type": "select",
+             "proxies": ["node-a", "node-b", "node-c"]},
+        ]}
+        report = run_subscription(
+            sub, timeout=5, samples=1, fetch=_stub_fetch_factory(),
+            direct_fetch=_stub_direct)
+        assert (report["total"], report["checked"],
+                report["alive"], report["skipped"]) == (3, 2, 2, 1)
+        assert report["nodes"][-1]["name"] == "node-c"
+        assert report["nodes"][-1]["status"] == "skipped"
+        assert report["best_by_group"] == {
+            "PROXY": report["nodes"][0]["name"]}
+        blob = render_subscription_table(report) + json.dumps(report)
+        assert "subuser" not in blob and "subpass" not in blob
+        assert "node-a" in blob and "100/100 (A)" in blob
+        assert json.loads(json.dumps(report))["alive"] == 2
+        limited = run_subscription(
+            sub, timeout=5, samples=1, fetch=_stub_fetch_factory(),
+            direct_fetch=_stub_direct, limit=1)
+        assert limited["total"] == 1
+
+    @check("controller: select/restore with quoted names + auth")
+    def _():
+        calls = []
+
+        def fake_request(method, path, body):
+            calls.append((method, path, body))
+            if method == "GET":
+                return 200, {"now": "node-a"}
+            return 204, {}
+
+        client = ControllerClient("http://127.0.0.1:9090/",
+                                  secret="s3cret", request=fake_request)
+        assert client.current_selection("PROXY") == "node-a"
+        client.select("My Group", "node b")
+        assert calls[0] == ("GET", "/proxies/PROXY", None)
+        assert calls[1] == ("PUT", "/proxies/My%20Group",
+                            {"name": "node b"})
+
+        def failing(method, path, body):
+            return 404, {}
+
+        bad = ControllerClient("http://127.0.0.1:9090", request=failing)
+        for fn in (lambda: bad.current_selection("PROXY"),
+                   lambda: bad.select("PROXY", "node-a")):
+            try:
+                fn()
+            except ProxyError:
+                continue
+            raise AssertionError("expected ProxyError on HTTP 404")
+
+    @check("subscription: controller mode checks all, restores selection")
+    def _():
+        sub = {"proxies": [
+            {"name": "node-a", "type": "vless", "server": "a.example",
+             "port": 443},
+            {"name": "node-b", "type": "ss", "server": "b.example",
+             "port": 8388},
+        ], "proxy-groups": [
+            {"name": "PROXY", "type": "select",
+             "proxies": ["node-a", "node-b"]},
+        ]}
+        selected = []
+
+        def fake_request(method, path, body):
+            if method == "GET":
+                return 200, {"now": "node-a"}
+            selected.append(body["name"])
+            return 204, {}
+
+        client = ControllerClient("http://127.0.0.1:9090",
+                                  request=fake_request)
+        via = parse_proxy_url("socks5://127.0.0.1:7890")
+        report = run_subscription(
+            sub, timeout=5, samples=1, fetch=_stub_fetch_factory(),
+            direct_fetch=_stub_direct, controller=client,
+            controller_group="PROXY", via_spec=via)
+        assert report["mode"] == "controller"
+        assert (report["checked"], report["alive"],
+                report["skipped"]) == (2, 2, 0)
+        # Both nodes selected for checks, original restored last.
+        assert selected == ["node-a", "node-b", "node-a"]
+        try:
+            run_subscription(sub, controller=client,
+                             controller_group="PROXY", via_spec=None)
+        except ProxyError:
+            pass
+        else:
+            raise AssertionError("controller without via must fail")
+
     passed = 0
     for name, fn in tests:
         try:
@@ -1137,7 +1588,8 @@ def self_test():
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="egress-check",
-        description="Single-node egress quality scorecard for a proxy.")
+        description="Egress quality scorecard for a proxy or a whole "
+                    "Clash subscription.")
     parser.add_argument("proxy", nargs="?",
                         help="proxy URL, e.g. socks5://user:pass@host:1080 "
                              "or http://host:8080")
@@ -1150,6 +1602,26 @@ def main(argv=None):
                              "ChatGPT, YouTube, GitHub, Google) and report "
                              "reachability verdicts incl. sent-to-China "
                              "detection")
+    parser.add_argument("--subscription", metavar="FILE",
+                        help="score every node in a Clash subscription "
+                             "YAML file (needs PyYAML) instead of a "
+                             "single proxy URL")
+    parser.add_argument("--controller", metavar="URL",
+                        help="Mihomo external-controller base URL, e.g. "
+                             "http://127.0.0.1:9090 (subscription mode: "
+                             "check every node through the core)")
+    parser.add_argument("--controller-group", metavar="NAME",
+                        default="PROXY",
+                        help="proxy group to select nodes in "
+                             "(default PROXY)")
+    parser.add_argument("--secret", metavar="SECRET",
+                        help="external-controller secret, if set")
+    parser.add_argument("--via", metavar="PROXY_URL",
+                        help="local proxy URL of the core's mixed port, "
+                             "e.g. socks5://127.0.0.1:7890 (required "
+                             "with --controller)")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="check at most N subscription nodes")
     parser.add_argument("--json", action="store_true",
                         help="print the result as JSON instead of a table")
     parser.add_argument("--self-test", action="store_true",
@@ -1160,12 +1632,48 @@ def main(argv=None):
 
     if args.self_test:
         return 0 if self_test() else 1
-    if not args.proxy:
-        parser.error("a proxy URL is required (or --self-test)")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.samples < 1:
         parser.error("--samples must be at least 1")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be at least 1")
+
+    if args.subscription:
+        if args.proxy:
+            parser.error("give either a proxy URL or --subscription, "
+                         "not both")
+        if bool(args.controller) != bool(args.via):
+            parser.error("--controller and --via must be given together")
+        try:
+            sub = load_subscription(args.subscription)
+            controller = None
+            via_spec = None
+            if args.controller:
+                controller = ControllerClient(
+                    args.controller, secret=args.secret,
+                    timeout=args.timeout)
+                via_spec = parse_proxy_url(args.via)
+            report = run_subscription(
+                sub, timeout=args.timeout, samples=args.samples,
+                verdicts=args.verdicts, controller=controller,
+                controller_group=args.controller_group,
+                via_spec=via_spec, limit=args.limit)
+        except ProxyError as e:
+            print(f"egress-check: {e}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            print(render_subscription_table(report))
+        return 0 if report["alive"] else 1
+
+    if args.controller or args.via or args.secret or args.limit:
+        parser.error("--controller/--via/--secret/--limit only apply "
+                     "to --subscription mode")
+    if not args.proxy:
+        parser.error("a proxy URL is required (or --self-test, "
+                     "or --subscription FILE)")
 
     try:
         spec = parse_proxy_url(args.proxy)
