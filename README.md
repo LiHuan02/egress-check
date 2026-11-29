@@ -7,6 +7,9 @@ the exit actually reach the AI services you care about (Gemini,
 Claude, ChatGPT, YouTube, GitHub, Google), or is it geo-routed to
 China? Point it at one proxy URL, or at a whole Clash subscription
 file (`--subscription`) to score every node in it, ranked best-first.
+Runs can be recorded to a history file (`--history`) and compared
+against the previous run (`--compare`), so scheduled re-checks show
+how a node's quality moves over time.
 
 ```text
 $ python3 egress-check.py socks5://user:pass@host:1080 --verdicts
@@ -81,6 +84,9 @@ python3 egress-check.py --subscription clash.yaml --verdicts --json
 python3 egress-check.py --subscription clash.yaml \
     --controller http://127.0.0.1:9090 --secret SECRET \
     --controller-group PROXY --via socks5://127.0.0.1:7890
+python3 egress-check.py socks5://host:1080 --verdicts \
+    --history history.jsonl --compare history.jsonl
+python3 egress-check.py --history history.jsonl
 python3 egress-check.py --self-test
 ```
 
@@ -112,6 +118,24 @@ python3 egress-check.py --self-test
   * The table ranks checked nodes by score (then latency), lists
     skipped nodes with their reasons, and ends with the best alive
     node per proxy group. Node credentials are never printed.
+* `--history FILE` appends the run to a JSONL history file (one JSON
+  object per line: timestamp, tool version, run kind, full result;
+  created if missing). Credentials are never stored — results only
+  carry the credential-free `scheme://host:port` form.
+* `--compare FILE` compares the fresh run with the most recent
+  matching run already in FILE (same proxy for single-node runs,
+  per node name for subscription runs) and reports what changed:
+  score and latency deltas, exit-IP / country moves, anonymity and
+  DNS changes, and per-service verdict flips (subscription mode:
+  improved/worsened/unchanged counts plus added/removed nodes). The
+  comparison is read *before* `--history` appends, so pointing both
+  flags at the same file gives "what changed since last time" on
+  every scheduled re-check. A missing compare file means "first
+  run"; a corrupt one is a hard error naming the bad line. With
+  `--json` the comparison rides along under a `comparison` key.
+* `egress-check.py --history FILE` with no proxy or subscription
+  prints a summary of the stored runs (newest first) instead of
+  probing anything — handy for a quick trend check.
 
 ## How each check works
 
@@ -176,7 +200,7 @@ clear install hint instead of a traceback.
 
 ## Self-test
 
-`--self-test` runs fully offline (21 checks): proxy-URL parsing, exact
+`--self-test` runs fully offline (26 checks): proxy-URL parsing, exact
 SOCKS5 handshake bytes (no-auth and user/pass), refused-CONNECT errors,
 HTTP response parsing (Content-Length and chunked), the HTTP-proxy
 CONNECT tunnel plus absolute-URI fallback, anonymity grading,
@@ -190,7 +214,12 @@ YAML parsing and entry mapping (including malformed entries being
 skipped, not crashing), a stubbed direct subscription run (ranking,
 skip reasons, best-per-group, credentials hidden), the controller
 client's select/restore calls with quoted names, and a stubbed
-controller-mode run proving the original group selection is restored.
+controller-mode run proving the original group selection is restored,
+history append/load roundtrips (including that credentials never
+reach the file, and that missing or corrupt history files fail
+loudly with the bad line named), single-node and subscription
+comparison deltas (score, latency, exit IP, verdict flips,
+added/removed nodes), and the history summary rendering.
 
 ## Related work and roadmap
 
@@ -204,10 +233,12 @@ file, with AI-service verdicts (Gemini / Claude / ChatGPT / YouTube /
 GitHub reachability plus "sent to China" detection) at its core.
 
 Roadmap: stage 1 — single-node mode. Stage 2 — AI service verdicts.
-Stage 3 (this release) — subscription mode: read a Clash YAML and
-score every node in it, directly or through a Mihomo
-external-controller. Stage 4 — streaming unlocks, scheduled
-re-checks, history.
+Stage 3 — subscription mode: read a Clash YAML and score every node
+in it, directly or through a Mihomo external-controller. Stage 4
+(this release) — history and comparison: JSONL run history,
+delta reports against the previous run, and a stored-runs summary,
+so scheduled re-checks show how node quality moves over time.
+Next: streaming unlocks.
 
 ## Limitations
 

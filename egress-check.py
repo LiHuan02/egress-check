@@ -36,6 +36,9 @@ Usage:
     egress-check.py --subscription clash.yaml \\
         --controller http://127.0.0.1:9090 --secret SECRET \\
         --controller-group PROXY --via socks5://127.0.0.1:7890
+    egress-check.py socks5://host:1080 --verdicts \\
+        --history history.jsonl --compare history.jsonl
+    egress-check.py --history history.jsonl
     egress-check.py --self-test
 
 Subscription mode (stage 3) reads a Clash/Mihomo subscription YAML and
@@ -49,14 +52,29 @@ external-controller API and checked through the core's local proxy port
 Subscription mode needs PyYAML (``pip install pyyaml``); everything
 else stays standard-library only.
 
-This is stage 3 of the egress-check project (single-node mode +
-AI-service verdicts + subscription scorecard). Stage 4 adds
-streaming-unlock checks and scheduled re-checks with history.
+History (stage 4): ``--history FILE`` appends each run to a JSONL
+history file (one JSON object per line: timestamp, tool version, run
+kind, and the full result — credentials are never stored, results
+only ever carry the credential-free ``scheme://host:port`` form).
+``--compare FILE`` additionally compares the fresh run against the
+most recent matching entry already in FILE (same proxy for
+single-node runs, per node name for subscription runs) and reports
+what changed: score and latency deltas, exit-IP / country moves,
+anonymity and DNS changes, and per-service verdict flips. When both
+flags point at the same file the comparison is read *before* the new
+run is appended, so a scheduled re-check shows the change since last
+time. Running with ``--history FILE`` and no proxy or subscription
+prints a summary of the stored runs instead of probing anything.
+
+This is stage 4 of the egress-check project (single-node mode +
+AI-service verdicts + subscription scorecard + history/compare).
+Streaming-unlock checks are still to come.
 """
 
 import argparse
 import base64
 import json
+import os
 import socket
 import ssl
 import statistics
@@ -66,7 +84,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 USER_AGENT = "egress-check/" + VERSION
 
 IP_API_URL = ("http://ip-api.com/json/"
@@ -1101,6 +1119,259 @@ def render_table(result):
 
 
 # --------------------------------------------------------------------------
+# History and comparison (stage 4)
+# --------------------------------------------------------------------------
+
+def _utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def history_entry(kind, payload, ts=None):
+    """Wrap one run for the history file. kind is "single" or
+    "subscription"; payload is the run_check result or the
+    run_subscription report. Payloads never contain credentials:
+    results carry only the credential-free proxy display form."""
+    return {"ts": ts or _utc_now(), "version": VERSION, "kind": kind,
+            "payload": payload}
+
+
+def append_history(path, entry):
+    """Append one entry as a JSON line, creating the file if needed."""
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        raise ProxyError(f"cannot write history file {path}: {e}")
+
+
+def load_history(path):
+    """Read all entries from a JSONL history file, oldest first.
+
+    Blank lines are skipped. A missing file or a corrupt line raises
+    ProxyError — history is evidence, so it is never silently dropped.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        raise ProxyError(f"history file not found: {path}")
+    except OSError as e:
+        raise ProxyError(f"cannot read history file {path}: {e}")
+    entries = []
+    for lineno, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError as e:
+            raise ProxyError(
+                f"history file {path} line {lineno}: not valid JSON ({e})")
+        if not isinstance(entry, dict) or "kind" not in entry \
+                or "payload" not in entry:
+            raise ProxyError(
+                f"history file {path} line {lineno}: not a history entry")
+        entries.append(entry)
+    return entries
+
+
+def latest_matching(entries, kind, proxy_display=None):
+    """Most recent entry of the given kind (and proxy, for single
+    runs), or None when the history has no match yet."""
+    for entry in reversed(entries):
+        if entry.get("kind") != kind:
+            continue
+        if kind == "single" and proxy_display is not None and \
+                (entry.get("payload") or {}).get("proxy") != proxy_display:
+            continue
+        return entry
+    return None
+
+
+def _verdict_changes(old_verdicts, new_verdicts):
+    """{key: {"from": old, "to": new}} for services whose verdict
+    differs. A side without verdicts counts as None."""
+    old_verdicts = old_verdicts or {}
+    new_verdicts = new_verdicts or {}
+    changes = {}
+    for key in sorted(set(old_verdicts) | set(new_verdicts)):
+        old = (old_verdicts.get(key) or {}).get("verdict")
+        new = (new_verdicts.get(key) or {}).get("verdict")
+        if old != new:
+            changes[key] = {"from": old, "to": new}
+    return changes
+
+
+def _latency_delta(current, previous):
+    cur = (current.get("latency_ms") or {}).get("median")
+    prev = (previous.get("latency_ms") or {}).get("median")
+    if cur is None or prev is None:
+        return None
+    return cur - prev
+
+
+def compare_single(current, previous):
+    """Delta between two run_check results for the same proxy."""
+    return {
+        "score_delta": (current.get("score") or 0)
+                       - (previous.get("score") or 0),
+        "grade_from": previous.get("grade"),
+        "grade_to": current.get("grade"),
+        "alive_from": bool(previous.get("alive")),
+        "alive_to": bool(current.get("alive")),
+        "latency_delta_ms": _latency_delta(current, previous),
+        "exit_ip_from": previous.get("exit_ip"),
+        "exit_ip_to": current.get("exit_ip"),
+        "country_code_from": previous.get("country_code"),
+        "country_code_to": current.get("country_code"),
+        "anonymity_from": previous.get("anonymity"),
+        "anonymity_to": current.get("anonymity"),
+        "dns_from": (previous.get("dns") or {}).get("mode"),
+        "dns_to": (current.get("dns") or {}).get("mode"),
+        "verdict_changes": _verdict_changes(previous.get("verdicts"),
+                                            current.get("verdicts")),
+    }
+
+
+def compare_subscription(current, previous):
+    """Per-node deltas between two run_subscription reports,
+    matched by node name."""
+    prev_by_name = {r["name"]: r for r in previous.get("nodes") or []}
+    nodes = {}
+    added = []
+    improved = worsened = unchanged = 0
+    for row in current.get("nodes") or []:
+        name = row["name"]
+        prev_row = prev_by_name.get(name)
+        if prev_row is None:
+            added.append(name)
+            continue
+        cur_res = row.get("result") or {}
+        prev_res = prev_row.get("result") or {}
+        delta = {
+            "status_from": prev_row.get("status"),
+            "status_to": row.get("status"),
+            "score_delta": (cur_res.get("score") or 0)
+                           - (prev_res.get("score") or 0)
+            if row.get("status") == "checked"
+            and prev_row.get("status") == "checked" else None,
+            "alive_from": bool(prev_res.get("alive")),
+            "alive_to": bool(cur_res.get("alive")),
+            "latency_delta_ms": _latency_delta(cur_res, prev_res),
+            "exit_ip_from": prev_res.get("exit_ip"),
+            "exit_ip_to": cur_res.get("exit_ip"),
+            "verdict_changes": _verdict_changes(prev_res.get("verdicts"),
+                                                cur_res.get("verdicts")),
+        }
+        nodes[name] = delta
+        if delta["score_delta"] is not None:
+            if delta["score_delta"] > 0:
+                improved += 1
+            elif delta["score_delta"] < 0:
+                worsened += 1
+            else:
+                unchanged += 1
+    current_names = {r["name"] for r in current.get("nodes") or []}
+    removed = [n for n in prev_by_name if n not in current_names]
+    return {"nodes": nodes, "added": added, "removed": removed,
+            "improved": improved, "worsened": worsened,
+            "unchanged": unchanged}
+
+
+def _signed(value):
+    return f"+{value}" if value > 0 else str(value)
+
+
+def render_comparison_single(cmp, previous_ts):
+    """Human-readable delta block for a single-node comparison."""
+    lines = [f"compared with previous run ({previous_ts}):"]
+    bits = [f"score {_signed(cmp['score_delta'])}"]
+    if cmp["grade_from"] != cmp["grade_to"]:
+        bits.append(f"grade {cmp['grade_from']} -> {cmp['grade_to']}")
+    if cmp["alive_from"] != cmp["alive_to"]:
+        bits.append("alive " + ("yes" if cmp["alive_to"] else "no")
+                    + " (was " + ("yes" if cmp["alive_from"] else "no")
+                    + ")")
+    if cmp["latency_delta_ms"] is not None:
+        bits.append(f"latency {_signed(cmp['latency_delta_ms'])} ms")
+    lines.append("  " + ", ".join(bits))
+    if cmp["exit_ip_from"] != cmp["exit_ip_to"]:
+        lines.append(f"  exit IP {cmp['exit_ip_from']} -> "
+                     f"{cmp['exit_ip_to']}")
+    if cmp["country_code_from"] != cmp["country_code_to"]:
+        lines.append(f"  country {cmp['country_code_from']} -> "
+                     f"{cmp['country_code_to']}")
+    if cmp["anonymity_from"] != cmp["anonymity_to"]:
+        lines.append(f"  anonymity {cmp['anonymity_from']} -> "
+                     f"{cmp['anonymity_to']}")
+    if cmp["dns_from"] != cmp["dns_to"]:
+        lines.append(f"  DNS {cmp['dns_from']} -> {cmp['dns_to']}")
+    for key, change in cmp["verdict_changes"].items():
+        lines.append(f"  verdict {key}: {change['from']} -> "
+                     f"{change['to']}")
+    if len(lines) == 2 and cmp["score_delta"] == 0 and \
+            cmp["latency_delta_ms"] in (None, 0):
+        lines.append("  no change in score, latency, exit or verdicts")
+    return "\n".join(lines)
+
+
+def render_comparison_subscription(cmp, previous_ts):
+    """Human-readable delta block for a subscription comparison."""
+    lines = [f"compared with previous run ({previous_ts}): "
+             f"{cmp['improved']} improved, {cmp['worsened']} worsened, "
+             f"{cmp['unchanged']} unchanged"]
+    for name in sorted(cmp["nodes"]):
+        d = cmp["nodes"][name]
+        bits = []
+        if d["score_delta"]:
+            bits.append(f"score {_signed(d['score_delta'])}")
+        if d["alive_from"] != d["alive_to"]:
+            bits.append("alive " + ("yes" if d["alive_to"] else "no"))
+        if d["latency_delta_ms"]:
+            bits.append(f"latency {_signed(d['latency_delta_ms'])} ms")
+        if d["exit_ip_from"] != d["exit_ip_to"]:
+            bits.append(f"exit {d['exit_ip_from']} -> {d['exit_ip_to']}")
+        for key, change in d["verdict_changes"].items():
+            bits.append(f"{key}: {change['from']} -> {change['to']}")
+        if bits:
+            lines.append(f"  {name}: " + ", ".join(bits))
+    if cmp["added"]:
+        lines.append("  added: " + ", ".join(sorted(cmp["added"])))
+    if cmp["removed"]:
+        lines.append("  removed: " + ", ".join(sorted(cmp["removed"])))
+    return "\n".join(lines)
+
+
+def render_history_summary(entries, limit=20):
+    """One line per stored run, newest first (last `limit` runs)."""
+    if not entries:
+        return "history is empty: no runs recorded yet"
+    shown = entries[-limit:]
+    lines = [f"history: {len(entries)} run(s) recorded"
+             + (f", showing last {len(shown)}" if len(shown) < len(entries)
+                else "")]
+    for entry in reversed(shown):
+        payload = entry.get("payload") or {}
+        if entry.get("kind") == "subscription":
+            best = next((r for r in payload.get("nodes") or []
+                         if r.get("status") == "checked"
+                         and (r.get("result") or {}).get("alive")), None)
+            best_text = (f"best {best['name']} "
+                         f"{best['result']['score']}/100"
+                         if best else "no node alive")
+            lines.append(
+                f"{entry.get('ts')}  subscription  "
+                f"{payload.get('alive')}/{payload.get('checked')} alive, "
+                f"{best_text}")
+        else:
+            lat = (payload.get("latency_ms") or {}).get("median")
+            lines.append(
+                f"{entry.get('ts')}  {payload.get('proxy')}  "
+                f"{payload.get('score')}/100 ({payload.get('grade')})"
+                + (f", {lat} ms" if lat is not None else ", dead"))
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # Self-test (fully offline)
 # --------------------------------------------------------------------------
 
@@ -1568,6 +1839,130 @@ proxy-groups:
         else:
             raise AssertionError("controller without via must fail")
 
+    @check("history: append/load roundtrip, no credentials stored")
+    def _():
+        import tempfile
+        spec = parse_proxy_url("socks5://user:s3cretpass@host.example:1080")
+        result = {"proxy": spec.display, "alive": True, "score": 90,
+                  "grade": "A", "latency_ms": {"median": 120}}
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        os.unlink(path)  # append must create the file
+        try:
+            append_history(path, history_entry("single", result,
+                                               ts="2026-11-29T00:00:00Z"))
+            append_history(path, history_entry("single", result,
+                                               ts="2026-11-29T01:00:00Z"))
+            with open(path, encoding="utf-8") as fh:
+                assert "s3cretpass" not in fh.read()
+            entries = load_history(path)
+            assert len(entries) == 2
+            assert entries[0]["ts"] == "2026-11-29T00:00:00Z"
+            assert entries[0]["version"] == VERSION
+            assert entries[0]["kind"] == "single"
+            assert entries[0]["payload"]["score"] == 90
+            latest = latest_matching(entries, "single", spec.display)
+            assert latest["ts"] == "2026-11-29T01:00:00Z"
+            assert latest_matching(entries, "single",
+                                   "socks5://other:1080") is None
+            assert latest_matching(entries, "subscription") is None
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    @check("history: missing file and corrupt lines raise ProxyError")
+    def _():
+        import tempfile
+        try:
+            load_history("/nonexistent-dir-xyz/history.jsonl")
+        except ProxyError as e:
+            assert "not found" in str(e)
+        else:
+            raise AssertionError("missing history file must raise")
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n")  # blank lines are skipped
+                fh.write('{"ts": "t", "kind": "single", "payload": {}}\n')
+                fh.write("not json\n")
+            try:
+                load_history(path)
+            except ProxyError as e:
+                assert "line 3" in str(e)
+            else:
+                raise AssertionError("corrupt history line must raise")
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
+    @check("compare single: score/latency/exit/verdict deltas")
+    def _():
+        prev = {"proxy": "socks5://h:1080", "alive": True, "score": 85,
+                "grade": "A", "exit_ip": "203.0.113.1",
+                "country_code": "US", "anonymity": "elite",
+                "dns": {"mode": "remote"},
+                "latency_ms": {"median": 300},
+                "verdicts": {"claude": {"verdict": "ok"},
+                             "google": {"verdict": "ok"}}}
+        cur = {"proxy": "socks5://h:1080", "alive": True, "score": 90,
+               "grade": "A", "exit_ip": "203.0.113.2",
+               "country_code": "US", "anonymity": "anonymous",
+               "dns": {"mode": "remote"},
+               "latency_ms": {"median": 250},
+               "verdicts": {"claude": {"verdict": "captcha"},
+                            "google": {"verdict": "ok"}}}
+        cmp = compare_single(cur, prev)
+        assert cmp["score_delta"] == 5
+        assert cmp["latency_delta_ms"] == -50
+        assert cmp["exit_ip_from"] == "203.0.113.1"
+        assert cmp["verdict_changes"] == {
+            "claude": {"from": "ok", "to": "captcha"}}
+        same = compare_single(prev, prev)
+        assert same["score_delta"] == 0 and same["verdict_changes"] == {}
+        text = render_comparison_single(cmp, "2026-11-28T00:00:00Z")
+        assert "score +5" in text and "latency -50 ms" in text
+        assert "claude: ok -> captcha" in text
+
+    @check("compare subscription: per-node deltas, added/removed")
+    def _():
+        def node(name, score, alive=True, median=100):
+            return {"name": name, "type": "socks5", "groups": [],
+                    "status": "checked", "skip_reason": None,
+                    "result": {"alive": alive, "score": score,
+                               "grade": "A", "exit_ip": "203.0.113.1",
+                               "latency_ms": {"median": median},
+                               "verdicts": None}}
+        prev = {"nodes": [node("a", 80), node("b", 70), node("gone", 60)]}
+        cur = {"nodes": [node("a", 90), node("b", 70), node("new", 50)]}
+        cmp = compare_subscription(cur, prev)
+        assert cmp["nodes"]["a"]["score_delta"] == 10
+        assert cmp["nodes"]["b"]["score_delta"] == 0
+        assert cmp["added"] == ["new"] and cmp["removed"] == ["gone"]
+        assert (cmp["improved"], cmp["worsened"],
+                cmp["unchanged"]) == (1, 0, 1)
+        text = render_comparison_subscription(cmp, "2026-11-28T00:00:00Z")
+        assert "1 improved" in text and "a: score +10" in text
+        assert "added: new" in text and "removed: gone" in text
+
+    @check("history summary: newest first, single + subscription")
+    def _():
+        entries = [
+            history_entry("single",
+                          {"proxy": "socks5://h:1080", "score": 85,
+                           "grade": "A", "latency_ms": {"median": 300}},
+                          ts="2026-11-28T00:00:00Z"),
+            history_entry("subscription",
+                          {"alive": 1, "checked": 2, "nodes": [
+                              {"name": "a", "status": "checked",
+                               "result": {"alive": True, "score": 90}}]},
+                          ts="2026-11-29T00:00:00Z"),
+        ]
+        text = render_history_summary(entries)
+        assert text.index("2026-11-29") < text.index("2026-11-28")
+        assert "85/100 (A), 300 ms" in text
+        assert "1/2 alive, best a 90/100" in text
+        assert "empty" in render_history_summary([])
+
     passed = 0
     for name, fn in tests:
         try:
@@ -1622,6 +2017,16 @@ def main(argv=None):
                              "with --controller)")
     parser.add_argument("--limit", type=int, default=None,
                         help="check at most N subscription nodes")
+    parser.add_argument("--history", metavar="FILE",
+                        help="append this run to a JSONL history file "
+                             "(created if missing); with no proxy or "
+                             "--subscription, print a summary of the "
+                             "stored runs instead of probing")
+    parser.add_argument("--compare", metavar="FILE",
+                        help="compare this run with the most recent "
+                             "matching run in a history FILE (read "
+                             "before --history appends, so both flags "
+                             "may point at the same file)")
     parser.add_argument("--json", action="store_true",
                         help="print the result as JSON instead of a table")
     parser.add_argument("--self-test", action="store_true",
@@ -1638,6 +2043,36 @@ def main(argv=None):
         parser.error("--samples must be at least 1")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
+
+    def previous_entry(kind, proxy_display=None):
+        """Latest matching history entry for --compare, or None.
+        A compare file that does not exist yet means "first run";
+        a corrupt one raises ProxyError."""
+        if not args.compare or not os.path.exists(args.compare):
+            return None
+        return latest_matching(load_history(args.compare), kind,
+                               proxy_display)
+
+    # History summary mode: --history with nothing to probe.
+    if args.history and not args.proxy and not args.subscription \
+            and not args.compare:
+        if args.verdicts or args.controller or args.via or args.secret \
+                or args.limit:
+            parser.error("--verdicts/--controller/--via/--secret/--limit "
+                         "do not apply when only showing history")
+        try:
+            entries = load_history(args.history)
+        except ProxyError as e:
+            print(f"egress-check: {e}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(entries, indent=2, ensure_ascii=False))
+        else:
+            print(render_history_summary(entries))
+        return 0
+    if args.compare and not args.proxy and not args.subscription:
+        parser.error("--compare needs a proxy URL or --subscription "
+                     "to compare against")
 
     if args.subscription:
         if args.proxy:
@@ -1662,10 +2097,36 @@ def main(argv=None):
         except ProxyError as e:
             print(f"egress-check: {e}", file=sys.stderr)
             return 2
+        try:
+            prev = previous_entry("subscription")
+        except ProxyError as e:
+            print(f"egress-check: {e}", file=sys.stderr)
+            return 2
+        comparison = (compare_subscription(report, prev["payload"])
+                      if prev else None)
         if args.json:
-            print(json.dumps(report, indent=2, ensure_ascii=False))
+            out = dict(report)
+            if args.compare:
+                out["comparison"] = (
+                    {"previous_ts": prev["ts"], **comparison}
+                    if comparison is not None else None)
+            print(json.dumps(out, indent=2, ensure_ascii=False))
         else:
             print(render_subscription_table(report))
+            if args.compare:
+                if comparison is not None:
+                    print(render_comparison_subscription(
+                        comparison, prev["ts"]))
+                else:
+                    print(f"no previous subscription run in "
+                          f"{args.compare} to compare with")
+        if args.history:
+            try:
+                append_history(args.history,
+                               history_entry("subscription", report))
+            except ProxyError as e:
+                print(f"egress-check: {e}", file=sys.stderr)
+                return 2
         return 0 if report["alive"] else 1
 
     if args.controller or args.via or args.secret or args.limit:
@@ -1673,7 +2134,8 @@ def main(argv=None):
                      "to --subscription mode")
     if not args.proxy:
         parser.error("a proxy URL is required (or --self-test, "
-                     "or --subscription FILE)")
+                     "--subscription FILE, or --history FILE to show "
+                     "stored runs)")
 
     try:
         spec = parse_proxy_url(args.proxy)
@@ -1683,10 +2145,35 @@ def main(argv=None):
 
     result = run_check(spec, timeout=args.timeout, samples=args.samples,
                        verdicts=args.verdicts)
+    try:
+        prev = previous_entry("single", spec.display)
+    except ProxyError as e:
+        print(f"egress-check: {e}", file=sys.stderr)
+        return 2
+    comparison = (compare_single(result, prev["payload"])
+                  if prev else None)
     if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        out = dict(result)
+        if args.compare:
+            out["comparison"] = (
+                {"previous_ts": prev["ts"], **comparison}
+                if comparison is not None else None)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
         print(render_table(result))
+        if args.compare:
+            if comparison is not None:
+                print(render_comparison_single(comparison, prev["ts"]))
+            else:
+                print(f"no previous run for {spec.display} in "
+                      f"{args.compare} to compare with")
+    if args.history:
+        try:
+            append_history(args.history,
+                           history_entry("single", result))
+        except ProxyError as e:
+            print(f"egress-check: {e}", file=sys.stderr)
+            return 2
     return 0 if result["alive"] else 1
 
 
