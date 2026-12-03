@@ -86,6 +86,8 @@ python3 egress-check.py --subscription clash.yaml \
     --controller-group PROXY --via socks5://127.0.0.1:7890
 python3 egress-check.py socks5://host:1080 --verdicts \
     --history history.jsonl --compare history.jsonl
+python3 egress-check.py socks5://host:1080 --watch 3600 \
+    --history history.jsonl --compare history.jsonl
 python3 egress-check.py --history history.jsonl
 python3 egress-check.py --self-test
 ```
@@ -136,6 +138,16 @@ python3 egress-check.py --self-test
 * `egress-check.py --history FILE` with no proxy or subscription
   prints a summary of the stored runs (newest first) instead of
   probing anything — handy for a quick trend check.
+* `--watch SECONDS` repeats the check every SECONDS until Ctrl-C —
+  a scheduled patrol. `--watch-count N` stops after N passes. Each
+  pass re-reads the subscription (in subscription mode), compares,
+  and appends history exactly like a one-off run, so pointing
+  `--history` and `--compare` at the same file makes every pass
+  after the first report what changed since the pass before it.
+  The exit status is the last completed pass's status; a
+  usage/config error (status 2) stops the patrol immediately
+  instead of retrying. With `--json`, each pass prints one compact
+  JSON object per line (JSONL).
 
 ## How each check works
 
@@ -200,7 +212,7 @@ clear install hint instead of a traceback.
 
 ## Self-test
 
-`--self-test` runs fully offline (26 checks): proxy-URL parsing, exact
+`--self-test` runs fully offline (30 checks): proxy-URL parsing, exact
 SOCKS5 handshake bytes (no-auth and user/pass), refused-CONNECT errors,
 HTTP response parsing (Content-Length and chunked), the HTTP-proxy
 CONNECT tunnel plus absolute-URI fallback, anonymity grading,
@@ -219,7 +231,10 @@ history append/load roundtrips (including that credentials never
 reach the file, and that missing or corrupt history files fail
 loudly with the bad line named), single-node and subscription
 comparison deltas (score, latency, exit IP, verdict flips,
-added/removed nodes), and the history summary rendering.
+added/removed nodes), the history summary rendering, and the watch
+patrol loop (exact pass counts, sleeping only between passes,
+Ctrl-C keeping the last result, config errors stopping the patrol,
+and one history entry appended per pass).
 
 ## Related work and roadmap
 
@@ -235,9 +250,10 @@ GitHub reachability plus "sent to China" detection) at its core.
 Roadmap: stage 1 — single-node mode. Stage 2 — AI service verdicts.
 Stage 3 — subscription mode: read a Clash YAML and score every node
 in it, directly or through a Mihomo external-controller. Stage 4
-(this release) — history and comparison: JSONL run history,
-delta reports against the previous run, and a stored-runs summary,
-so scheduled re-checks show how node quality moves over time.
+(this release) — history and comparison plus scheduled patrol:
+JSONL run history, delta reports against the previous run, a
+stored-runs summary, and `--watch` re-checks, so node quality can
+be tracked as it moves over time.
 Next: streaming unlocks.
 
 ## Limitations

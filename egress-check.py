@@ -38,6 +38,8 @@ Usage:
         --controller-group PROXY --via socks5://127.0.0.1:7890
     egress-check.py socks5://host:1080 --verdicts \\
         --history history.jsonl --compare history.jsonl
+    egress-check.py socks5://host:1080 --watch 3600 \\
+        --history history.jsonl --compare history.jsonl
     egress-check.py --history history.jsonl
     egress-check.py --self-test
 
@@ -66,9 +68,20 @@ run is appended, so a scheduled re-check shows the change since last
 time. Running with ``--history FILE`` and no proxy or subscription
 prints a summary of the stored runs instead of probing anything.
 
+Watch (stage 4, scheduled patrol): ``--watch SECONDS`` repeats the
+check every SECONDS until interrupted with Ctrl-C (or until
+``--watch-count N`` runs have completed). Each pass re-reads the
+compare file and appends to the history file exactly like a one-off
+run, so pointing both at the same file makes every pass after the
+first compare against the pass before it. The exit status is the
+last completed pass's status; a usage/config error (status 2) stops
+the patrol immediately instead of retrying. With ``--json`` each
+pass prints one compact JSON object per line (JSONL) instead of a
+pretty-printed block.
+
 This is stage 4 of the egress-check project (single-node mode +
-AI-service verdicts + subscription scorecard + history/compare).
-Streaming-unlock checks are still to come.
+AI-service verdicts + subscription scorecard + history/compare +
+scheduled patrol). Streaming-unlock checks are still to come.
 """
 
 import argparse
@@ -84,7 +97,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 USER_AGENT = "egress-check/" + VERSION
 
 IP_API_URL = ("http://ip-api.com/json/"
@@ -1372,6 +1385,43 @@ def render_history_summary(entries, limit=20):
 
 
 # --------------------------------------------------------------------------
+# Scheduled patrol (--watch)
+# --------------------------------------------------------------------------
+
+def run_watch(pass_fn, interval, count=None, sleep_fn=None):
+    """Run pass_fn(iteration) repeatedly, every `interval` seconds.
+
+    pass_fn takes the 1-based iteration number and returns an exit
+    code (0 alive / 1 dead / 2 usage or config error). The patrol
+    stops when `count` passes have completed (forever when count is
+    None), when a pass returns 2 (config errors do not heal by
+    retrying), or on KeyboardInterrupt. There is no sleep after the
+    final pass. Returns the last completed pass's exit code, or 130
+    when interrupted before the first pass completed. sleep_fn is
+    injectable for tests (defaults to time.sleep).
+    """
+    if interval is None or interval <= 0:
+        raise ValueError("watch interval must be positive")
+    if count is not None and count < 1:
+        raise ValueError("watch count must be at least 1")
+    sleep = sleep_fn if sleep_fn is not None else time.sleep
+    last_code = None
+    iteration = 0
+    try:
+        while count is None or iteration < count:
+            iteration += 1
+            last_code = pass_fn(iteration)
+            if last_code == 2:
+                return 2
+            if count is not None and iteration >= count:
+                break
+            sleep(interval)
+    except KeyboardInterrupt:
+        return last_code if last_code is not None else 130
+    return last_code
+
+
+# --------------------------------------------------------------------------
 # Self-test (fully offline)
 # --------------------------------------------------------------------------
 
@@ -1963,6 +2013,71 @@ proxy-groups:
         assert "1/2 alive, best a 90/100" in text
         assert "empty" in render_history_summary([])
 
+    @check("watch: exact count, sleeps only between passes, last code wins")
+    def _():
+        calls = []
+        sleeps = []
+        codes = iter([1, 0, 0])
+
+        def one_pass(i):
+            calls.append(i)
+            return next(codes)
+
+        result = run_watch(one_pass, 5, count=3,
+                           sleep_fn=sleeps.append)
+        assert calls == [1, 2, 3]
+        assert sleeps == [5, 5]  # no sleep after the final pass
+        assert result == 0
+
+    @check("watch: interrupt during sleep keeps last pass result")
+    def _():
+        calls = []
+
+        def boom(_seconds):
+            raise KeyboardInterrupt
+
+        result = run_watch(lambda i: calls.append(i) or 1, 60,
+                           count=None, sleep_fn=boom)
+        assert calls == [1]
+        assert result == 1
+
+    @check("watch: config error (2) stops patrol, bad args rejected")
+    def _():
+        calls = []
+        result = run_watch(lambda i: calls.append(i) or 2, 5,
+                           count=5, sleep_fn=lambda s: None)
+        assert calls == [1] and result == 2
+        for kwargs in ({"interval": 0}, {"interval": -1},
+                       {"interval": 5, "count": 0}):
+            try:
+                run_watch(lambda i: 0, sleep_fn=lambda s: None, **kwargs)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"run_watch must reject {kwargs}")
+
+    @check("watch + history: each pass appends one entry")
+    def _():
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        os.close(fd)
+        os.unlink(path)
+        try:
+            def one_pass(_i):
+                append_history(path, history_entry(
+                    "single",
+                    {"proxy": "socks5://h:1080", "alive": True,
+                     "score": 90, "grade": "A",
+                     "latency_ms": {"median": 100}}))
+                return 0
+
+            assert run_watch(one_pass, 1, count=2,
+                             sleep_fn=lambda s: None) == 0
+            assert len(load_history(path)) == 2
+        finally:
+            if os.path.exists(path):
+                os.unlink(path)
+
     passed = 0
     for name, fn in tests:
         try:
@@ -2027,6 +2142,16 @@ def main(argv=None):
                              "matching run in a history FILE (read "
                              "before --history appends, so both flags "
                              "may point at the same file)")
+    parser.add_argument("--watch", metavar="SECONDS", type=float,
+                        default=None,
+                        help="repeat the check every SECONDS until "
+                             "Ctrl-C (scheduled patrol); each pass "
+                             "compares and appends history like a "
+                             "one-off run")
+    parser.add_argument("--watch-count", metavar="N", type=int,
+                        default=None,
+                        help="stop after N watch passes (default: "
+                             "run until Ctrl-C)")
     parser.add_argument("--json", action="store_true",
                         help="print the result as JSON instead of a table")
     parser.add_argument("--self-test", action="store_true",
@@ -2043,6 +2168,13 @@ def main(argv=None):
         parser.error("--samples must be at least 1")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
+    if args.watch is not None and args.watch <= 0:
+        parser.error("--watch must be positive")
+    if args.watch_count is not None:
+        if args.watch is None:
+            parser.error("--watch-count needs --watch")
+        if args.watch_count < 1:
+            parser.error("--watch-count must be at least 1")
 
     def previous_entry(kind, proxy_display=None):
         """Latest matching history entry for --compare, or None.
@@ -2057,9 +2189,9 @@ def main(argv=None):
     if args.history and not args.proxy and not args.subscription \
             and not args.compare:
         if args.verdicts or args.controller or args.via or args.secret \
-                or args.limit:
-            parser.error("--verdicts/--controller/--via/--secret/--limit "
-                         "do not apply when only showing history")
+                or args.limit or args.watch is not None:
+            parser.error("--verdicts/--controller/--via/--secret/--limit/"
+                         "--watch do not apply when only showing history")
         try:
             entries = load_history(args.history)
         except ProxyError as e:
@@ -2074,60 +2206,84 @@ def main(argv=None):
         parser.error("--compare needs a proxy URL or --subscription "
                      "to compare against")
 
+    def watched(pass_fn):
+        """Run pass_fn once, or as the --watch scheduled patrol."""
+        if args.watch is None:
+            return pass_fn()
+
+        def one_pass(iteration):
+            if not args.json:
+                print(f"--- watch run {iteration} at {_utc_now()} ---")
+            return pass_fn()
+
+        return run_watch(one_pass, args.watch,
+                         count=args.watch_count)
+
+    # In watch mode each pass prints one compact JSON object per
+    # line (JSONL); one-off runs keep the pretty-printed block.
+    json_indent = None if args.watch is not None else 2
+
     if args.subscription:
         if args.proxy:
             parser.error("give either a proxy URL or --subscription, "
                          "not both")
         if bool(args.controller) != bool(args.via):
             parser.error("--controller and --via must be given together")
-        try:
-            sub = load_subscription(args.subscription)
-            controller = None
-            via_spec = None
-            if args.controller:
-                controller = ControllerClient(
-                    args.controller, secret=args.secret,
-                    timeout=args.timeout)
-                via_spec = parse_proxy_url(args.via)
-            report = run_subscription(
-                sub, timeout=args.timeout, samples=args.samples,
-                verdicts=args.verdicts, controller=controller,
-                controller_group=args.controller_group,
-                via_spec=via_spec, limit=args.limit)
-        except ProxyError as e:
-            print(f"egress-check: {e}", file=sys.stderr)
-            return 2
-        try:
-            prev = previous_entry("subscription")
-        except ProxyError as e:
-            print(f"egress-check: {e}", file=sys.stderr)
-            return 2
-        comparison = (compare_subscription(report, prev["payload"])
-                      if prev else None)
-        if args.json:
-            out = dict(report)
-            if args.compare:
-                out["comparison"] = (
-                    {"previous_ts": prev["ts"], **comparison}
-                    if comparison is not None else None)
-            print(json.dumps(out, indent=2, ensure_ascii=False))
-        else:
-            print(render_subscription_table(report))
-            if args.compare:
-                if comparison is not None:
-                    print(render_comparison_subscription(
-                        comparison, prev["ts"]))
-                else:
-                    print(f"no previous subscription run in "
-                          f"{args.compare} to compare with")
-        if args.history:
+
+        def subscription_pass():
+            # Re-read the subscription every pass so a patrol picks
+            # up updated node lists between runs.
             try:
-                append_history(args.history,
-                               history_entry("subscription", report))
+                sub = load_subscription(args.subscription)
+                controller = None
+                via_spec = None
+                if args.controller:
+                    controller = ControllerClient(
+                        args.controller, secret=args.secret,
+                        timeout=args.timeout)
+                    via_spec = parse_proxy_url(args.via)
+                report = run_subscription(
+                    sub, timeout=args.timeout, samples=args.samples,
+                    verdicts=args.verdicts, controller=controller,
+                    controller_group=args.controller_group,
+                    via_spec=via_spec, limit=args.limit)
             except ProxyError as e:
                 print(f"egress-check: {e}", file=sys.stderr)
                 return 2
-        return 0 if report["alive"] else 1
+            try:
+                prev = previous_entry("subscription")
+            except ProxyError as e:
+                print(f"egress-check: {e}", file=sys.stderr)
+                return 2
+            comparison = (compare_subscription(report, prev["payload"])
+                          if prev else None)
+            if args.json:
+                out = dict(report)
+                if args.compare:
+                    out["comparison"] = (
+                        {"previous_ts": prev["ts"], **comparison}
+                        if comparison is not None else None)
+                print(json.dumps(out, indent=json_indent,
+                                 ensure_ascii=False))
+            else:
+                print(render_subscription_table(report))
+                if args.compare:
+                    if comparison is not None:
+                        print(render_comparison_subscription(
+                            comparison, prev["ts"]))
+                    else:
+                        print(f"no previous subscription run in "
+                              f"{args.compare} to compare with")
+            if args.history:
+                try:
+                    append_history(args.history,
+                                   history_entry("subscription", report))
+                except ProxyError as e:
+                    print(f"egress-check: {e}", file=sys.stderr)
+                    return 2
+            return 0 if report["alive"] else 1
+
+        return watched(subscription_pass)
 
     if args.controller or args.via or args.secret or args.limit:
         parser.error("--controller/--via/--secret/--limit only apply "
@@ -2143,38 +2299,44 @@ def main(argv=None):
         print(f"egress-check: {e}", file=sys.stderr)
         return 2
 
-    result = run_check(spec, timeout=args.timeout, samples=args.samples,
-                       verdicts=args.verdicts)
-    try:
-        prev = previous_entry("single", spec.display)
-    except ProxyError as e:
-        print(f"egress-check: {e}", file=sys.stderr)
-        return 2
-    comparison = (compare_single(result, prev["payload"])
-                  if prev else None)
-    if args.json:
-        out = dict(result)
-        if args.compare:
-            out["comparison"] = (
-                {"previous_ts": prev["ts"], **comparison}
-                if comparison is not None else None)
-        print(json.dumps(out, indent=2, ensure_ascii=False))
-    else:
-        print(render_table(result))
-        if args.compare:
-            if comparison is not None:
-                print(render_comparison_single(comparison, prev["ts"]))
-            else:
-                print(f"no previous run for {spec.display} in "
-                      f"{args.compare} to compare with")
-    if args.history:
+    def single_pass():
+        result = run_check(spec, timeout=args.timeout,
+                           samples=args.samples,
+                           verdicts=args.verdicts)
         try:
-            append_history(args.history,
-                           history_entry("single", result))
+            prev = previous_entry("single", spec.display)
         except ProxyError as e:
             print(f"egress-check: {e}", file=sys.stderr)
             return 2
-    return 0 if result["alive"] else 1
+        comparison = (compare_single(result, prev["payload"])
+                      if prev else None)
+        if args.json:
+            out = dict(result)
+            if args.compare:
+                out["comparison"] = (
+                    {"previous_ts": prev["ts"], **comparison}
+                    if comparison is not None else None)
+            print(json.dumps(out, indent=json_indent,
+                             ensure_ascii=False))
+        else:
+            print(render_table(result))
+            if args.compare:
+                if comparison is not None:
+                    print(render_comparison_single(comparison,
+                                                   prev["ts"]))
+                else:
+                    print(f"no previous run for {spec.display} in "
+                          f"{args.compare} to compare with")
+        if args.history:
+            try:
+                append_history(args.history,
+                               history_entry("single", result))
+            except ProxyError as e:
+                print(f"egress-check: {e}", file=sys.stderr)
+                return 2
+        return 0 if result["alive"] else 1
+
+    return watched(single_pass)
 
 
 if __name__ == "__main__":
