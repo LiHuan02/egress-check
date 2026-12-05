@@ -5,7 +5,9 @@ node alive, where does traffic actually come out, does it leak your
 real IP, how slow is it, does DNS leak — and, with `--verdicts`, can
 the exit actually reach the AI services you care about (Gemini,
 Claude, ChatGPT, YouTube, GitHub, Google), or is it geo-routed to
-China? Point it at one proxy URL, or at a whole Clash subscription
+China? With `--streaming`, do streaming services (Netflix, Disney+,
+Spotify, BBC iPlayer, Hulu) serve this exit, or refuse its region?
+Point it at one proxy URL, or at a whole Clash subscription
 file (`--subscription`) to score every node in it, ranked best-first.
 Runs can be recorded to a history file (`--history`) and compared
 against the previous run (`--compare`), so scheduled re-checks show
@@ -79,6 +81,7 @@ python3 egress-check.py socks5://user:pass@host:1080
 python3 egress-check.py http://host:8080 --json
 python3 egress-check.py socks5://host:1080 --samples 3 --timeout 8
 python3 egress-check.py socks5://host:1080 --verdicts
+python3 egress-check.py socks5://host:1080 --streaming
 python3 egress-check.py --subscription clash.yaml
 python3 egress-check.py --subscription clash.yaml --verdicts --json
 python3 egress-check.py --subscription clash.yaml \
@@ -101,6 +104,10 @@ python3 egress-check.py --self-test
 * `--verdicts` additionally probes six services through the proxy and
   reports one verdict per service (see below). Off by default, so a
   plain run stays fast.
+* `--streaming` additionally probes five streaming services through
+  the proxy and reports one verdict per service (see below). Also
+  off by default; combinable with `--verdicts`, `--subscription`,
+  `--history`/`--compare` and `--watch`.
 * `--json` prints the full result as machine-readable JSON instead of
   the table.
 * `--subscription FILE` scores every node in a Clash/Mihomo
@@ -128,7 +135,8 @@ python3 egress-check.py --self-test
   matching run already in FILE (same proxy for single-node runs,
   per node name for subscription runs) and reports what changed:
   score and latency deltas, exit-IP / country moves, anonymity and
-  DNS changes, and per-service verdict flips (subscription mode:
+  DNS changes, and per-service verdict and streaming flips
+  (subscription mode:
   improved/worsened/unchanged counts plus added/removed nodes). The
   comparison is read *before* `--history` appends, so pointing both
   flags at the same file gives "what changed since last time" on
@@ -189,6 +197,20 @@ python3 egress-check.py --self-test
     refusal) or a plain 403/429.
   * `error` — the service answered with a 5xx.
   Verdicts are reported as-is and do **not** change the 0–100 score.
+* **Streaming probes** (`--streaming`) — one small GET of a public
+  page per streaming service (Netflix, Disney+, Spotify, BBC
+  iPlayer, Hulu) through the same proxy, redirects not followed.
+  Same verdict vocabulary minus `sent-to-china`. Region-block pages
+  are often served with HTTP 200, so the body and the redirect
+  target are checked for block wording ("only available in the
+  UK", "only available in the United States", a redirect to a
+  `not-available` page, ...), not just the status code. No accounts
+  or logins are involved: `ok` means the public page was served
+  without a region-block signal. It does **not** guarantee that
+  playback after login will not still be geo-fenced — treat it as a
+  first signal, not an unlock certificate. Streaming verdicts also
+  do not change the score, and `--compare` reports streaming flips
+  alongside verdict flips.
 
 ## Scoring
 
@@ -212,7 +234,7 @@ clear install hint instead of a traceback.
 
 ## Self-test
 
-`--self-test` runs fully offline (30 checks): proxy-URL parsing, exact
+`--self-test` runs fully offline (35 checks): proxy-URL parsing, exact
 SOCKS5 handshake bytes (no-auth and user/pass), refused-CONNECT errors,
 HTTP response parsing (Content-Length and chunked), the HTTP-proxy
 CONNECT tunnel plus absolute-URI fallback, anonymity grading,
@@ -221,7 +243,11 @@ proxy (scores 0), a check that credentials never appear in output,
 verdict classification (Gemini auth error vs region refusal, Google
 redirect to `.hk` vs plain 200, Cloudflare challenge pages), a stubbed
 verdicts run covering all six services, a fetch failure degrading to
-`blocked`, a TLS-wrap failure surfacing as `ProxyError`, subscription
+`blocked`, streaming classification (region-block wording on an
+HTTP 200 page, a redirect to a `not-available` page, Cloudflare
+challenge pages), a stubbed streaming run covering all five services,
+streaming flips in comparisons, a TLS-wrap failure surfacing as
+`ProxyError`, subscription
 YAML parsing and entry mapping (including malformed entries being
 skipped, not crashing), a stubbed direct subscription run (ranking,
 skip reasons, best-per-group, credentials hidden), the controller
@@ -250,11 +276,12 @@ GitHub reachability plus "sent to China" detection) at its core.
 Roadmap: stage 1 — single-node mode. Stage 2 — AI service verdicts.
 Stage 3 — subscription mode: read a Clash YAML and score every node
 in it, directly or through a Mihomo external-controller. Stage 4
-(this release) — history and comparison plus scheduled patrol:
-JSONL run history, delta reports against the previous run, a
-stored-runs summary, and `--watch` re-checks, so node quality can
-be tracked as it moves over time.
-Next: streaming unlocks.
+(this release) — history and comparison plus scheduled patrol and
+streaming probes: JSONL run history, delta reports against the
+previous run, a stored-runs summary, `--watch` re-checks, and
+`--streaming` region-block signals for Netflix / Disney+ / Spotify /
+BBC iPlayer / Hulu, so node quality can be tracked as it moves over
+time. The four-stage roadmap is now complete.
 
 ## Limitations
 
@@ -266,6 +293,12 @@ Next: streaming unlocks.
 * Verdicts are a single GET each: a service that is slow or flaky can
   show `blocked` on one run and `ok` on the next — re-run before
   concluding a node is unusable for that service.
+* Streaming probes only fetch public pages without logging in. An
+  `ok` streaming verdict means no region-block signal was seen on
+  that page; the service may still geo-fence playback, catalogs or
+  account signup after login. Conversely, block wording on a page
+  is a signal, not proof — confirm with a real login before buying
+  a node for streaming.
 * In subscription direct mode, only `socks5`/`http` nodes can be
   checked; everything else is skipped. Checking those nodes needs a
   running Mihomo core with the subscription loaded, reachable via

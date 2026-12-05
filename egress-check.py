@@ -31,6 +31,7 @@ Usage:
     egress-check.py http://host:8080 --json
     egress-check.py socks5://host:1080 --samples 3 --timeout 8
     egress-check.py socks5://host:1080 --verdicts
+    egress-check.py socks5://host:1080 --streaming
     egress-check.py --subscription clash.yaml
     egress-check.py --subscription clash.yaml --verdicts --json
     egress-check.py --subscription clash.yaml \\
@@ -79,9 +80,17 @@ the patrol immediately instead of retrying. With ``--json`` each
 pass prints one compact JSON object per line (JSONL) instead of a
 pretty-printed block.
 
-This is stage 4 of the egress-check project (single-node mode +
-AI-service verdicts + subscription scorecard + history/compare +
-scheduled patrol). Streaming-unlock checks are still to come.
+Streaming (stage 4): ``--streaming`` probes one public page per
+streaming service (Netflix, Disney+, Spotify, BBC iPlayer, Hulu)
+through the same proxy and reports reachability plus region-block
+signals — a page or redirect that says this region is not served.
+It does not log in, so an ``ok`` verdict means the public page was
+served without a region-block signal; it cannot guarantee that
+playback after login will not still be geo-fenced.
+
+This is stage 4 of the egress-check project, now complete
+(single-node mode + AI-service verdicts + subscription scorecard +
+history/compare + scheduled patrol + streaming probes).
 """
 
 import argparse
@@ -97,7 +106,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 USER_AGENT = "egress-check/" + VERSION
 
 IP_API_URL = ("http://ip-api.com/json/"
@@ -687,6 +696,100 @@ def run_verdicts(spec, fetch, timeout, exit_country_code=None):
     return out
 
 
+# Streaming probes (stage 4)
+# --------------------------------------------------------------------------
+#
+# Same shape as the AI-service verdicts, aimed at streaming services:
+# one small GET of a public page per service, through the same proxy,
+# redirects not followed. No accounts or logins are involved, so this
+# reports reachability and region-block *signals* only — an "ok" means
+# the public page was served without saying this region is unserved;
+# it cannot guarantee playback after login will not still be
+# geo-fenced. Region-block pages are often served with HTTP 200, so
+# the body (and redirect target) is checked for block wording, not
+# just the status code.
+
+# (key, display name, probe URL)
+STREAMING_SERVICES = (
+    ("netflix", "Netflix", "https://www.netflix.com/"),
+    ("disneyplus", "Disney+", "https://www.disneyplus.com/"),
+    ("spotify", "Spotify", "https://open.spotify.com/"),
+    ("bbc_iplayer", "BBC iPlayer", "https://www.bbc.co.uk/iplayer"),
+    ("hulu", "Hulu", "https://www.hulu.com/"),
+)
+
+# Per-service region-block wording, on top of the generic
+# REGION_MARKERS. Lowercase substrings matched against the body.
+STREAMING_EXTRA_MARKERS = {
+    "netflix": ("netflix is not available",),
+    "disneyplus": ("disney+ is not available", "coming soon"),
+    "spotify": ("spotify is currently not available",),
+    "bbc_iplayer": ("only available in the uk", "outside the uk",
+                    "only available to viewers in the uk"),
+    "hulu": ("only available in the united states",),
+}
+
+# Redirect targets that themselves say "not served here".
+STREAMING_REDIRECT_MARKERS = ("not-available", "not_available",
+                              "unavailable", "coming-soon",
+                              "coming_soon", "geo-block", "geoblock")
+
+
+def classify_streaming(service, res, exit_country_code=None):
+    """Classify one streaming probe response. Returns (verdict,
+    evidence) with the same vocabulary as classify_verdict minus
+    "sent-to-china": ok | region-blocked | captcha | blocked | error.
+    """
+    status = res.status
+    text = _body_text(res).lower()
+    if _is_cloudflare_challenge(res):
+        return ("captcha",
+                f"HTTP {status}, Cloudflare verification page served")
+    markers = REGION_MARKERS + STREAMING_EXTRA_MARKERS.get(service, ())
+    if any(m in text for m in markers):
+        return ("region-blocked",
+                f"HTTP {status}, page says this region is not served"
+                + (f" (exit in {exit_country_code})"
+                   if exit_country_code else ""))
+    loc = (res.headers.get("location") or "").lower()
+    if status in (301, 302, 303, 307, 308) and \
+            any(m in loc for m in STREAMING_REDIRECT_MARKERS):
+        return ("region-blocked",
+                f"HTTP {status}, redirects to {loc} — "
+                f"this region is not served")
+    if status in (200, 301, 302, 303, 307, 308):
+        return ("ok", f"HTTP {status}"
+                + (f", redirects to {loc}" if loc else ""))
+    if status == 429:
+        return ("blocked", "HTTP 429 rate-limited")
+    if status >= 500:
+        return ("error", f"HTTP {status} from the service")
+    return ("blocked", f"HTTP {status}")
+
+
+def run_streaming(spec, fetch, timeout, exit_country_code=None):
+    """Probe every STREAMING_SERVICES URL through the proxy.
+
+    Returns {key: {"service", "url", "verdict", "evidence", "status"}},
+    exactly like run_verdicts; a failed fetch is "blocked".
+    """
+    out = {}
+    for key, label, url in STREAMING_SERVICES:
+        try:
+            res = fetch(spec, url, timeout)
+        except Exception as e:
+            out[key] = {"service": label, "url": url,
+                        "verdict": "blocked",
+                        "evidence": f"{type(e).__name__}: {e}",
+                        "status": None}
+            continue
+        verdict, evidence = classify_streaming(
+            key, res, exit_country_code)
+        out[key] = {"service": label, "url": url, "verdict": verdict,
+                    "evidence": evidence, "status": res.status}
+    return out
+
+
 def latency_points(median_ms):
     """Latency sub-score (20 max) from the median sample."""
     if median_ms is None:
@@ -725,12 +828,13 @@ def score_result(alive, median_ms, anonymity, dns_mode):
 
 
 def run_check(spec, timeout=10.0, samples=5, fetch=None, direct_fetch=None,
-              verdicts=False):
+              verdicts=False, streaming=False):
     """Run the full checkup. Returns a JSON-able result dict.
 
     verdicts=True additionally probes the AI services (stage 2) once
-    the proxy is known alive; the verdicts are reported as-is and do
-    not change the 0-100 score.
+    the proxy is known alive; streaming=True likewise probes the
+    streaming services (stage 4). Both are reported as-is and do not
+    change the 0-100 score.
     """
     fetch = fetch or http_fetch_via_proxy
     direct_fetch = direct_fetch or http_get_direct
@@ -740,7 +844,7 @@ def run_check(spec, timeout=10.0, samples=5, fetch=None, direct_fetch=None,
               "org": None, "asn": None, "latency_ms": None,
               "anonymity": "unknown", "anonymity_evidence": [],
               "dns": {"mode": "unknown", "evidence": "not run"},
-              "verdicts": None,
+              "verdicts": None, "streaming": None,
               "direct_ip": None, "score": 0, "grade": "F",
               "error": None}
 
@@ -804,6 +908,9 @@ def run_check(spec, timeout=10.0, samples=5, fetch=None, direct_fetch=None,
 
     if verdicts:
         result["verdicts"] = run_verdicts(
+            spec, fetch, timeout, result.get("country_code"))
+    if streaming:
+        result["streaming"] = run_streaming(
             spec, fetch, timeout, result.get("country_code"))
 
     result["score"], result["grade"] = score_result(
@@ -962,6 +1069,7 @@ def _rank_key(row):
 
 
 def run_subscription(sub, timeout=10.0, samples=5, verdicts=False,
+                     streaming=False,
                      fetch=None, direct_fetch=None, controller=None,
                      controller_group=None, via_spec=None, limit=None):
     """Score every node in a parsed subscription. Returns a report dict.
@@ -1004,7 +1112,7 @@ def run_subscription(sub, timeout=10.0, samples=5, verdicts=False,
                 row["result"] = run_check(
                     via_spec, timeout=timeout, samples=samples,
                     fetch=fetch, direct_fetch=direct_fetch,
-                    verdicts=verdicts)
+                    verdicts=verdicts, streaming=streaming)
                 row["status"] = "checked"
             else:
                 spec, reason = proxy_entry_to_spec(entry)
@@ -1014,7 +1122,7 @@ def run_subscription(sub, timeout=10.0, samples=5, verdicts=False,
                     row["result"] = run_check(
                         spec, timeout=timeout, samples=samples,
                         fetch=fetch, direct_fetch=direct_fetch,
-                        verdicts=verdicts)
+                        verdicts=verdicts, streaming=streaming)
                     row["status"] = "checked"
             rows.append(row)
     finally:
@@ -1072,6 +1180,16 @@ def render_subscription_table(report):
             if bad:
                 detail += "; " + ", ".join(bad)
             lines.append(f"{'':<4}verdicts: {detail}")
+        if res.get("streaming"):
+            ok = sum(1 for v in res["streaming"].values()
+                     if v["verdict"] == "ok")
+            bad = [f"{v['service']}:{v['verdict']}"
+                   for v in res["streaming"].values()
+                   if v["verdict"] != "ok"]
+            detail = f"{ok}/{len(res['streaming'])} services ok"
+            if bad:
+                detail += "; " + ", ".join(bad)
+            lines.append(f"{'':<4}streaming: {detail}")
     skipped = [r for r in report["nodes"] if r["status"] != "checked"]
     if skipped:
         lines.append("skipped:")
@@ -1124,6 +1242,12 @@ def render_table(result):
         lines.append("verdicts")
         for key, _label, _url in VERDICT_SERVICES:
             v = result["verdicts"][key]
+            lines.append(f"  {v['service']:<11} {v['verdict']} — "
+                         f"{v['evidence']}")
+    if result.get("streaming"):
+        lines.append("streaming")
+        for key, _label, _url in STREAMING_SERVICES:
+            v = result["streaming"][key]
             lines.append(f"  {v['service']:<11} {v['verdict']} — "
                          f"{v['evidence']}")
     lines.append(row("score",
@@ -1242,6 +1366,8 @@ def compare_single(current, previous):
         "dns_to": (current.get("dns") or {}).get("mode"),
         "verdict_changes": _verdict_changes(previous.get("verdicts"),
                                             current.get("verdicts")),
+        "streaming_changes": _verdict_changes(
+            previous.get("streaming"), current.get("streaming")),
     }
 
 
@@ -1274,6 +1400,8 @@ def compare_subscription(current, previous):
             "exit_ip_to": cur_res.get("exit_ip"),
             "verdict_changes": _verdict_changes(prev_res.get("verdicts"),
                                                 cur_res.get("verdicts")),
+            "streaming_changes": _verdict_changes(
+                prev_res.get("streaming"), cur_res.get("streaming")),
         }
         nodes[name] = delta
         if delta["score_delta"] is not None:
@@ -1321,9 +1449,13 @@ def render_comparison_single(cmp, previous_ts):
     for key, change in cmp["verdict_changes"].items():
         lines.append(f"  verdict {key}: {change['from']} -> "
                      f"{change['to']}")
+    for key, change in cmp.get("streaming_changes", {}).items():
+        lines.append(f"  streaming {key}: {change['from']} -> "
+                     f"{change['to']}")
     if len(lines) == 2 and cmp["score_delta"] == 0 and \
             cmp["latency_delta_ms"] in (None, 0):
-        lines.append("  no change in score, latency, exit or verdicts")
+        lines.append("  no change in score, latency, exit, verdicts "
+                     "or streaming")
     return "\n".join(lines)
 
 
@@ -1345,6 +1477,9 @@ def render_comparison_subscription(cmp, previous_ts):
             bits.append(f"exit {d['exit_ip_from']} -> {d['exit_ip_to']}")
         for key, change in d["verdict_changes"].items():
             bits.append(f"{key}: {change['from']} -> {change['to']}")
+        for key, change in d.get("streaming_changes", {}).items():
+            bits.append(f"streaming {key}: {change['from']} -> "
+                        f"{change['to']}")
         if bits:
             lines.append(f"  {name}: " + ", ".join(bits))
     if cmp["added"]:
@@ -1481,6 +1616,16 @@ def _stub_fetch_factory():
             return FetchResult(200, {}, body, 90.0)
         if "google.com" in url:
             return FetchResult(200, {}, b"<html>Google</html>", 95.0)
+        if "netflix.com" in url:
+            return FetchResult(200, {}, b"<html>Netflix</html>", 105.0)
+        if "disneyplus.com" in url:
+            return FetchResult(200, {}, b"<html>Disney+</html>", 115.0)
+        if "spotify.com" in url:
+            return FetchResult(200, {}, b"<html>Spotify</html>", 85.0)
+        if "bbc.co.uk" in url:
+            return FetchResult(200, {}, b"<html>BBC iPlayer</html>", 95.0)
+        if "hulu.com" in url:
+            return FetchResult(200, {}, b"<html>Hulu</html>", 100.0)
         raise ProxyError(f"stub: unexpected URL {url}")
     return fetch
 
@@ -1702,6 +1847,93 @@ def self_test():
         assert "verdicts" in table and "Gemini API" in table
         assert json.loads(json.dumps(res))["verdicts"]["google"][
             "verdict"] == "ok"
+
+    @check("streaming: classify ok / region-blocked / captcha / blocked")
+    def _():
+        v, _ = classify_streaming(
+            "netflix", FetchResult(200, {}, b"<html>Netflix</html>",
+                                   10.0), "US")
+        assert v == "ok"
+        # Region-block pages are often HTTP 200 with block wording.
+        v, ev = classify_streaming(
+            "bbc_iplayer",
+            FetchResult(200, {},
+                        b"Sorry, this is only available in the UK",
+                        10.0), "US")
+        assert v == "region-blocked" and "US" in ev
+        v, _ = classify_streaming(
+            "hulu",
+            FetchResult(403, {},
+                        b"This is only available in the United States",
+                        10.0), "GB")
+        assert v == "region-blocked"
+        # A redirect to a "not available" page is itself the signal.
+        v, _ = classify_streaming(
+            "disneyplus",
+            FetchResult(302, {"location":
+                              "https://www.disneyplus.com/not-available"},
+                        b"", 10.0), "CN")
+        assert v == "region-blocked"
+        v, _ = classify_streaming(
+            "spotify",
+            FetchResult(403, {}, b"<title>Just a moment...</title>",
+                        10.0))
+        assert v == "captcha"
+        v, _ = classify_streaming(
+            "netflix", FetchResult(403, {}, b"Forbidden", 10.0))
+        assert v == "blocked"
+        v, _ = classify_streaming(
+            "netflix", FetchResult(503, {}, b"oops", 10.0))
+        assert v == "error"
+
+    @check("streaming: run_streaming via stub covers all five services")
+    def _():
+        spec = parse_proxy_url("socks5://127.0.0.1:1080")
+        out = run_streaming(spec, _stub_fetch_factory(), 5, "US")
+        assert set(out) == {"netflix", "disneyplus", "spotify",
+                            "bbc_iplayer", "hulu"}
+        assert all(v["verdict"] == "ok" for v in out.values())
+        assert all(v["status"] is not None for v in out.values())
+
+    @check("streaming: fetch failure is blocked, not a crash")
+    def _():
+        def boom(spec, url, timeout):
+            raise ProxyError("stub: timeout")
+        out = run_streaming(parse_proxy_url("socks5://127.0.0.1:1080"),
+                            boom, 5, "US")
+        assert all(v["verdict"] == "blocked" for v in out.values())
+
+    @check("run_check: streaming=True adds streaming and renders it")
+    def _():
+        spec = parse_proxy_url("socks5://127.0.0.1:1080")
+        res = run_check(spec, timeout=5, samples=1,
+                        fetch=_stub_fetch_factory(),
+                        direct_fetch=_stub_direct, streaming=True)
+        assert res["streaming"] is not None
+        assert res["streaming"]["netflix"]["verdict"] == "ok"
+        assert res["verdicts"] is None  # independent of --verdicts
+        table = render_table(res)
+        assert "streaming" in table and "Netflix" in table
+        assert json.loads(json.dumps(res))["streaming"]["hulu"][
+            "verdict"] == "ok"
+
+    @check("compare: streaming flips are reported")
+    def _():
+        prev = {"score": 80, "grade": "A", "alive": True,
+                "streaming": {"netflix": {"verdict": "ok"},
+                              "hulu": {"verdict": "ok"}}}
+        cur = {"score": 80, "grade": "A", "alive": True,
+               "streaming": {"netflix": {"verdict": "region-blocked"},
+                             "hulu": {"verdict": "ok"}}}
+        cmp = compare_single(cur, prev)
+        assert cmp["streaming_changes"] == {
+            "netflix": {"from": "ok", "to": "region-blocked"}}
+        assert "streaming netflix: ok -> region-blocked" in \
+            render_comparison_single(cmp, "2026-12-01T00:00:00Z")
+        # A side without streaming counts as None, like verdicts.
+        cmp = compare_single(cur, {"score": 80, "grade": "A",
+                                   "alive": True})
+        assert cmp["streaming_changes"]["netflix"]["from"] is None
 
     @check("https: TLS wrap failure surfaces as ProxyError")
     def _():
@@ -2112,6 +2344,12 @@ def main(argv=None):
                              "ChatGPT, YouTube, GitHub, Google) and report "
                              "reachability verdicts incl. sent-to-China "
                              "detection")
+    parser.add_argument("--streaming", action="store_true",
+                        help="also probe streaming services (Netflix, "
+                             "Disney+, Spotify, BBC iPlayer, Hulu) and "
+                             "report reachability / region-block "
+                             "signals from their public pages (no "
+                             "login; playback unlock is not guaranteed)")
     parser.add_argument("--subscription", metavar="FILE",
                         help="score every node in a Clash subscription "
                              "YAML file (needs PyYAML) instead of a "
@@ -2188,10 +2426,12 @@ def main(argv=None):
     # History summary mode: --history with nothing to probe.
     if args.history and not args.proxy and not args.subscription \
             and not args.compare:
-        if args.verdicts or args.controller or args.via or args.secret \
+        if args.verdicts or args.streaming or args.controller \
+                or args.via or args.secret \
                 or args.limit or args.watch is not None:
-            parser.error("--verdicts/--controller/--via/--secret/--limit/"
-                         "--watch do not apply when only showing history")
+            parser.error("--verdicts/--streaming/--controller/--via/"
+                         "--secret/--limit/--watch do not apply when "
+                         "only showing history")
         try:
             entries = load_history(args.history)
         except ProxyError as e:
@@ -2244,7 +2484,8 @@ def main(argv=None):
                     via_spec = parse_proxy_url(args.via)
                 report = run_subscription(
                     sub, timeout=args.timeout, samples=args.samples,
-                    verdicts=args.verdicts, controller=controller,
+                    verdicts=args.verdicts, streaming=args.streaming,
+                    controller=controller,
                     controller_group=args.controller_group,
                     via_spec=via_spec, limit=args.limit)
             except ProxyError as e:
@@ -2302,7 +2543,8 @@ def main(argv=None):
     def single_pass():
         result = run_check(spec, timeout=args.timeout,
                            samples=args.samples,
-                           verdicts=args.verdicts)
+                           verdicts=args.verdicts,
+                           streaming=args.streaming)
         try:
             prev = previous_entry("single", spec.display)
         except ProxyError as e:
